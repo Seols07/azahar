@@ -70,6 +70,7 @@
 #include "jni/id_cache.h"
 #include "jni/input_manager.h"
 #include "jni/ndk_motion.h"
+#include "jni/pkmn_bridge.h"
 #include "multiplayer.h"
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/gpu.h"
@@ -397,12 +398,14 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     }
 
     system.RegisterCoreLoopThreadId();
+    SCOPE_EXIT({ PkmnBridge::Reset(); });
 
     // Start running emulation
     while (!stop_run) {
         if (!pause_emulation) {
             const auto result = system.RunLoop();
             if (result == Core::System::ResultStatus::Success) {
+                PkmnBridge::Tick(system);
                 continue;
             }
             if (result == Core::System::ResultStatus::ShutdownRequested) {
@@ -1363,6 +1366,16 @@ void Java_org_citra_citra_1emu_NativeLibrary_deleteVulkanShaderCache(JNIEnv* env
 void JNICALL Java_org_citra_citra_1emu_NativeLibrary_addDefaultSetting(JNIEnv* env, jobject obj,
                                                                        jstring key, jstring value) {
     Config::AddDefaultSettingValue(GetJString(env, key), GetJString(env, value));
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_injectTouchNormalized(JNIEnv* env,
+                                                                   [[maybe_unused]] jobject obj,
+                                                                   jfloat nx, jfloat ny,
+                                                                   jboolean pressed) {
+    if (window) {
+        window->InjectTouchNormalized(static_cast<float>(nx), static_cast<float>(ny),
+                                      pressed == JNI_TRUE);
+    }
 }
 
 } // extern "C"
