@@ -209,6 +209,9 @@ public:
      */
     void TouchMoved(unsigned framebuffer_x, unsigned framebuffer_y);
 
+    /// Injects a normalized (0..1) 3DS bottom-screen touch event regardless of bottom rect visibility.
+    void InjectTouchNormalized(float nx, float ny, bool pressed);
+
     /**
      * Returns currently active configuration.
      * @note Accesses to the returned object need not be consistent because it may be modified in
