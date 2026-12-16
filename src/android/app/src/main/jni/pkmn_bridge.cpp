@@ -419,17 +419,23 @@ void Tick(Core::System& system) {
                 }
             }
 
-            if (sub_vtable_norm == 0x00908F04) {
+            u8 app_active = 0;
+            u32 app_evt_vt = 0;
+            if (applet_stack != 0) {
+                SafeRead32(mem, *proc, applet_stack + 0x00, app_evt);
+                SafeRead8(mem, *proc, applet_stack + 0x0C, app_active);
+                if (app_evt != 0) {
+                    SafeRead32(mem, *proc, app_evt + 0x00, app_evt_vt);
+                }
+            }
+
+            if (app_evt_vt == 0x005990FC || app_evt_vt == 0x00599398) {
+                // EventFieldMenu (X-Menu open) or EventShopBuyCall (Poke Mart)
                 scene = PkmnScene::OverworldXMenu;
             } else if (sub_vtable_norm == 0x00908F8C || sub_vtable_norm == 0x00908EF0 ||
                        sub_vtable_norm == 0x00908EB0) {
                 scene = PkmnScene::OverworldSubTouch;
             } else {
-                u8 app_active = 0;
-                if (applet_stack != 0) {
-                    SafeRead32(mem, *proc, applet_stack + 0x00, app_evt);
-                    SafeRead8(mem, *proc, applet_stack + 0x0C, app_active);
-                }
                 VAddr field_player = 0;
                 u32 player_lock = 0;
                 if (SafeRead32(mem, *proc, field_sys + 0x158, field_player) && field_player != 0) {
