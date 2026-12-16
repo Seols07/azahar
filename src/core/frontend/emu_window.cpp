@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <cmath>
 #include <mutex>
 #include "common/settings.h"
@@ -192,6 +193,26 @@ void EmuWindow::TouchMoved(unsigned framebuffer_x, unsigned framebuffer_y) {
         std::tie(framebuffer_x, framebuffer_y) = ClipToTouchScreen(framebuffer_x, framebuffer_y);
 
     TouchPressed(framebuffer_x, framebuffer_y);
+}
+
+void EmuWindow::InjectTouchNormalized(float nx, float ny, bool pressed) {
+    std::scoped_lock guard{touch_state->mutex};
+    if (pressed) {
+        touch_state->touch_x = std::clamp(nx, 0.0f, 1.0f);
+        touch_state->touch_y = std::clamp(ny, 0.0f, 1.0f);
+        if (!touch_state->touch_pressed) {
+            touch_state->press_count++;
+        }
+        touch_state->touch_pressed = true;
+    } else {
+        if (touch_state->touch_pressed) {
+            touch_state->last_press_x = touch_state->touch_x;
+            touch_state->last_press_y = touch_state->touch_y;
+        }
+        touch_state->touch_pressed = false;
+        touch_state->touch_x = 0.0f;
+        touch_state->touch_y = 0.0f;
+    }
 }
 
 void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_portrait_mode) {
