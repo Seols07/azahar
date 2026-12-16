@@ -44,6 +44,7 @@ import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.fragments.EmulationFragment
 import org.citra.citra_emu.fragments.MessageDialogFragment
 import org.citra.citra_emu.model.Game
+import org.citra.citra_emu.pkmn.PkmnPrefs
 import org.citra.citra_emu.ui.main.MainActivity
 import org.citra.citra_emu.utils.BuildUtil
 import org.citra.citra_emu.utils.CitraDirectoryUtils
@@ -169,6 +170,13 @@ class EmulationActivity : AppCompatActivity() {
 
         // TODO: all 3dsx homebrew will have titleId = 0, so make this use something different
         if (game != null && game.titleId != 0L) NativeLibrary.playTimeManagerStart(game.titleId)
+        if (game != null && game.titleId == 0x0004000000055E00L) {
+            val uri = GameHelper.getLaunchUri(intent)
+                ?: game.path.takeIf { it.isNotEmpty() }?.let { Uri.parse(it) }
+            if (uri != null && (uri.scheme == "content" || uri.scheme == "file")) {
+                PkmnPrefs.saveRomUri(this, uri)
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
