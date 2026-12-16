@@ -49,6 +49,7 @@ class PkmnOverlayController(
     private var manualMode = MANUAL_AUTO // 0=Auto, 2=ForceSplit(C1)
     private var padOverrideInSplit = false
     private var lastLayoutMode = -1
+    private var lastSceneIsTitle = false
     private var lastDebugPollMs = 0L
 
     private var splitTopRect = intArrayOf(0, 108, 1440, 864)
@@ -477,11 +478,14 @@ class PkmnOverlayController(
     private fun pollNativeState() {
         val state = NativeLibrary.getPkmnState()
         val isPokey = ((state ushr 57) and 1L) != 0L
+        val scene = (state and 0xFL).toInt()
+        val isTitle = isPokey && scene == 1
         val layoutMode = if (isPokey) ((state ushr 58) and 0x3L).toInt() else MODE_TOP_ONLY
 
-        if (layoutMode != lastLayoutMode) {
-            applyUiMode(layoutMode)
+        if (layoutMode != lastLayoutMode || isTitle != lastSceneIsTitle) {
             lastLayoutMode = layoutMode
+            lastSceneIsTitle = isTitle
+            applyUiMode(layoutMode)
         }
 
         if (layoutMode == MODE_BATTLE_MOVE) {
@@ -512,7 +516,7 @@ class PkmnOverlayController(
                 padTogglePill?.visibility = View.GONE
             }
             MODE_SPLIT_BOTTOM -> {
-                inputOverlay.visibility = if (padOverrideInSplit) View.VISIBLE else View.INVISIBLE
+                inputOverlay.visibility = if (padOverrideInSplit || lastSceneIsTitle) View.VISIBLE else View.INVISIBLE
                 battleMainGroup?.visibility = View.GONE
                 battleMoveGroup?.visibility = View.GONE
                 padTogglePill?.visibility = View.VISIBLE
