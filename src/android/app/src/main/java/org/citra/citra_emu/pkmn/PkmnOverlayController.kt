@@ -644,7 +644,7 @@ class PkmnOverlayController(
             val catStr = PkmnMoveTable.categoryLabel(info.category)
 
             titleTv.text = info.name
-            metaTv.text = "$typeStr $catStr  PP $pp"
+            metaTv.text = "$typeStr·$catStr $pp"
             if (pp == 0) {
                 alpha = 0.45f
                 metaTv.setTextColor(Color.parseColor("#EF5350"))
