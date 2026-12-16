@@ -58,6 +58,7 @@ import org.citra.citra_emu.EmulationNavigationDirections
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
 import org.citra.citra_emu.activities.EmulationActivity
+import org.citra.citra_emu.pkmn.PkmnDebugHud
 import org.citra.citra_emu.databinding.DialogCheckboxBinding
 import org.citra.citra_emu.databinding.DialogSliderBinding
 import org.citra.citra_emu.databinding.FragmentEmulationBinding
@@ -91,6 +92,7 @@ class EmulationFragment :
 
     private lateinit var emulationState: EmulationState
     private var perfStatsUpdater: Runnable? = null
+    private var pkmnDebugHud: PkmnDebugHud? = null
 
     private val emulationActivity: EmulationActivity
         get() = (requireActivity() as EmulationActivity)
@@ -202,6 +204,11 @@ class EmulationFragment :
         binding.doneControlConfig.setOnClickListener {
             binding.doneControlConfig.visibility = View.GONE
             binding.surfaceInputOverlay.setIsInEditMode(false)
+        }
+
+        val hudParent = binding.surfaceEmulation.parent as? ViewGroup
+        if (hudParent != null) {
+            pkmnDebugHud = PkmnDebugHud(requireContext()).also { it.attach(hudParent) }
         }
 
         // Show/hide the "Stats" overlay
@@ -555,6 +562,8 @@ class EmulationFragment :
     override fun onDestroyView() {
         perfStatsUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
         perfStatsUpdater = null
+        pkmnDebugHud?.detach()
+        pkmnDebugHud = null
         super.onDestroyView()
     }
 
