@@ -1110,4 +1110,9 @@ object NativeLibrary {
         const val RELEASED = 0
         const val PRESSED = 1
     }
+
+    external fun getPkmnState(): Long
+    external fun getPkmnMovesPacked(): Long
+    external fun getPkmnDebugText(): String
+    external fun injectTouchNormalized(nx: Float, ny: Float, pressed: Boolean)
 }
