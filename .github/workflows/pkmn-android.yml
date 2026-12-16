@@ -53,11 +53,11 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
 
-      - name: Pack APK artifact
-        run: ../../../.ci/pack.sh
-        working-directory: src/android/app
-        env:
-          UNPACKED: 1
+      - name: Collect APK artifact
+        run: |
+          mkdir -p src/android/app/artifacts
+          find src/android/app/build/outputs/apk -name "*.apk" -exec cp -v {} src/android/app/artifacts/ \;
+          ls -la src/android/app/artifacts/
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
