@@ -171,7 +171,8 @@ class EmulationActivity : AppCompatActivity() {
         // TODO: all 3dsx homebrew will have titleId = 0, so make this use something different
         if (game != null && game.titleId != 0L) NativeLibrary.playTimeManagerStart(game.titleId)
         if (game != null && game.titleId == 0x0004000000055E00L) {
-            val uri = GameHelper.getLaunchUri(intent)
+            val rawLaunchUri = GameHelper.getLaunchUri(intent)?.takeIf { it != Uri.EMPTY }
+            val uri = rawLaunchUri
                 ?: game.path.takeIf { it.isNotEmpty() }?.let { Uri.parse(it) }
             if (uri != null && (uri.scheme == "content" || uri.scheme == "file")) {
                 PkmnPrefs.saveRomUri(this, uri)
