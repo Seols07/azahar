@@ -18,6 +18,7 @@
 #include "core/core.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
+#include "core/hle/service/ldr_ro/ldr_ro.h"
 #include "core/memory.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
@@ -30,7 +31,6 @@ constexpr u64 POKEY_USA_V10_TITLE_ID = 0x0004000000055E00ULL;
 constexpr VAddr ADDR_G_FRAMEWORK = 0x005E9E90;
 constexpr VAddr CODE_BIN_START = 0x00100000;
 constexpr VAddr CODE_BIN_END = 0x00600000;
-constexpr u32 CRO0_MAGIC = 0x304F5243; // "CRO0"
 constexpr VAddr CRO_GHIDRA_BASE = 0x00800000;
 
 enum class PkmnScene : u64 {
@@ -87,10 +87,6 @@ struct CroInfo {
     std::string name;
 };
 
-// O(1) cache for backward 4KB CRO0 page scan
-VAddr g_cached_vtable = 0;
-CroInfo g_cached_cro{};
-
 // Hysteresis state
 LayoutMode g_active_layout = LayoutMode::TopOnly;
 LayoutMode g_pending_layout = LayoutMode::TopOnly;
@@ -123,66 +119,20 @@ bool SafeRead32(Memory::MemorySystem& mem, const Kernel::Process& proc, VAddr ad
     return true;
 }
 
-std::string SafeReadAscii(Memory::MemorySystem& mem, const Kernel::Process& proc, VAddr addr,
-                          std::size_t max_len = 32) {
-    std::string s;
-    s.reserve(max_len);
-    for (std::size_t i = 0; i < max_len; ++i) {
-        u8 ch = 0;
-        if (!SafeRead8(mem, proc, addr + static_cast<VAddr>(i), ch) || ch == 0) {
-            break;
-        }
-        if (ch < 0x20 || ch > 0x7E) {
-            break;
-        }
-        s.push_back(static_cast<char>(ch));
-    }
-    return s;
-}
-
-bool ResolveCroForVtable(Memory::MemorySystem& mem, const Kernel::Process& proc, VAddr vtable,
+bool ResolveCroForVtable(Memory::MemorySystem& /*mem*/, const Kernel::Process& /*proc*/, VAddr vtable,
                          CroInfo& out) {
     if (vtable >= CODE_BIN_START && vtable < CODE_BIN_END) {
         return false;
     }
-    if (vtable == g_cached_vtable && g_cached_cro.base != 0) {
-        u32 magic = 0;
-        if (SafeRead32(mem, proc, g_cached_cro.base + 0x80, magic) && magic == CRO0_MAGIC) {
-            out = g_cached_cro;
+    const auto loaded = Service::LDR::GetLoadedCrosSnapshot();
+    for (const auto& entry : loaded) {
+        if (entry.base != 0 && entry.size != 0 && vtable >= entry.base &&
+            vtable < entry.base + entry.size) {
+            out.base = entry.base;
+            out.size = entry.size;
+            out.name = entry.name;
             return true;
         }
-        g_cached_vtable = 0;
-        g_cached_cro = {};
-    }
-
-    const VAddr start_page = vtable & ~0xFFFU;
-    for (u32 i = 0; i < 512; ++i) {
-        const VAddr page = start_page - (i * 0x1000U);
-        if (page < CODE_BIN_END) {
-            break;
-        }
-        u32 magic = 0;
-        if (!SafeRead32(mem, proc, page + 0x80, magic) || magic != CRO0_MAGIC) {
-            continue;
-        }
-        u32 file_size = 0;
-        if (!SafeRead32(mem, proc, page + 0x90, file_size) || file_size <= 0x180 ||
-            vtable >= page + file_size) {
-            continue;
-        }
-        out.base = page;
-        out.size = file_size;
-        out.name.clear();
-        u32 mod_name_va = 0;
-        if (SafeRead32(mem, proc, page + 0xC0, mod_name_va) && mod_name_va != 0) {
-            if (mod_name_va < page) {
-                mod_name_va += page;
-            }
-            out.name = SafeReadAscii(mem, proc, mod_name_va, 32);
-        }
-        g_cached_vtable = vtable;
-        g_cached_cro = out;
-        return true;
     }
     return false;
 }
@@ -265,8 +215,7 @@ namespace PkmnBridge {
 void Reset() {
     g_pkmn_state.store(0, std::memory_order_relaxed);
     g_pkmn_moves_packed.store(0, std::memory_order_relaxed);
-    g_cached_vtable = 0;
-    g_cached_cro = {};
+    Service::LDR::ClearLoadedCros();
     g_active_layout = LayoutMode::TopOnly;
     g_pending_layout = LayoutMode::TopOnly;
     g_pending_count = 0;
