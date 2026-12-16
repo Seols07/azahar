@@ -2,6 +2,9 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
+#include <mutex>
+
 #include "common/alignment.h"
 #include "common/archives.h"
 #include "common/common_types.h"
@@ -18,6 +21,38 @@ SERIALIZE_EXPORT_IMPL(Service::LDR::RO)
 SERIALIZE_EXPORT_IMPL(Service::LDR::ClientSlot)
 
 namespace Service::LDR {
+
+namespace {
+std::mutex g_loaded_cros_mutex;
+std::vector<LoadedCroInfo> g_loaded_cros;
+
+void RegisterLoadedCro(std::string name, VAddr base, u32 size) {
+    std::scoped_lock lock(g_loaded_cros_mutex);
+    g_loaded_cros.erase(
+        std::remove_if(g_loaded_cros.begin(), g_loaded_cros.end(),
+                       [base](const LoadedCroInfo& e) { return e.base == base; }),
+        g_loaded_cros.end());
+    g_loaded_cros.push_back(LoadedCroInfo{std::move(name), base, size});
+}
+
+void UnregisterLoadedCro(VAddr base) {
+    std::scoped_lock lock(g_loaded_cros_mutex);
+    g_loaded_cros.erase(
+        std::remove_if(g_loaded_cros.begin(), g_loaded_cros.end(),
+                       [base](const LoadedCroInfo& e) { return e.base == base; }),
+        g_loaded_cros.end());
+}
+} // namespace
+
+std::vector<LoadedCroInfo> GetLoadedCrosSnapshot() {
+    std::scoped_lock lock(g_loaded_cros_mutex);
+    return g_loaded_cros;
+}
+
+void ClearLoadedCros() {
+    std::scoped_lock lock(g_loaded_cros_mutex);
+    g_loaded_cros.clear();
+}
 
 static const Result ERROR_ALREADY_INITIALIZED = // 0xD9612FF9
     Result(ErrorDescription::AlreadyInitialized, ErrorModule::RO, ErrorSummary::Internal,
@@ -329,6 +364,7 @@ void RO::LoadCRO(Kernel::HLERequestContext& ctx, bool link_on_load_bug_fix) {
 
     LOG_INFO(Service_LDR, "CRO \"{}\" loaded at 0x{:08X}, fixed_end=0x{:08X}", cro.ModuleName(),
              cro_address, cro_address + fix_size);
+    RegisterLoadedCro(cro.ModuleName(), cro_address, fix_size);
 
     rb.Push(ResultSuccess, fix_size);
 }
@@ -367,6 +403,7 @@ void RO::UnloadCRO(Kernel::HLERequestContext& ctx) {
     }
 
     LOG_INFO(Service_LDR, "Unloading CRO \"{}\"", cro.ModuleName());
+    UnregisterLoadedCro(cro_address);
 
     u32 fixed_size = cro.GetFixedSize();
 
