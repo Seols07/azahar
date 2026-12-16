@@ -78,7 +78,7 @@ object NativeLibrary {
      * @param device The device ID of the gamepad.
      * @param axis   The axis ID
      * @param xAxis The value of the x-axis represented by the given ID.
-     * @param yAxis The value of the y-axis represented by the given ID
+     * @param yAxis The value of the y-axis represented by the given ID.
      */
     external fun onGamePadMoveEvent(device: String, axis: Int, xAxis: Float, yAxis: Float): Boolean
 
@@ -113,7 +113,7 @@ object NativeLibrary {
      * Handles touch events on the secondary display.
      *
      * @param xAxis  The value of the x-axis.
-     * @param yAxis  The value of the y-axis.
+     * @param yAxis  The value of the y-axis
      * @param pressed To identify if the touch held down or released.
      * @return true if the pointer is within the touchscreen
      */
@@ -1115,4 +1115,16 @@ object NativeLibrary {
     external fun getPkmnMovesPacked(): Long
     external fun getPkmnDebugText(): String
     external fun injectTouchNormalized(nx: Float, ny: Float, pressed: Boolean)
+    external fun setPkmnLayoutConfig(
+        autoEnabled: Boolean,
+        manualMode: Int,
+        splitTopX: Int,
+        splitTopY: Int,
+        splitTopW: Int,
+        splitTopH: Int,
+        splitBotX: Int,
+        splitBotY: Int,
+        splitBotW: Int,
+        splitBotH: Int
+    )
 }
