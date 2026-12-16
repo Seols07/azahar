@@ -14,10 +14,13 @@
 #include <fmt/format.h>
 #include <jni.h>
 
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
 #include "core/memory.h"
+#include "video_core/gpu.h"
+#include "video_core/renderer_base.h"
 
 namespace {
 
@@ -25,7 +28,6 @@ constexpr u64 POKEY_USA_V10_TITLE_ID = 0x0004000000055E00ULL;
 
 // code.bin static globals (USA v1.0, base 0x00100000)
 constexpr VAddr ADDR_G_FRAMEWORK = 0x005E9E90;
-constexpr VAddr ADDR_G_CROMGR = 0x005E9EF0;
 constexpr VAddr CODE_BIN_START = 0x00100000;
 constexpr VAddr CODE_BIN_END = 0x00600000;
 constexpr u32 CRO0_MAGIC = 0x304F5243; // "CRO0"
@@ -47,13 +49,53 @@ enum class PkmnScene : u64 {
     CutsceneTopOnly = 12,
 };
 
+enum class LayoutMode : u8 {
+    TopOnly = 0,     // Mode A: SingleScreen Top
+    BattleMain = 1,  // Mode B1: SingleScreen Top + Native Fight/Bag/Poke/Run
+    BattleMove = 2,  // Mode B2: SingleScreen Top + Native Move 1-4/Mega/Back
+    SplitBottom = 3, // Mode C1: CustomLayout Split Top + Bottom
+};
+
+struct LayoutConfig {
+    bool auto_enabled = true;
+    u8 manual_mode = 0; // 0=Auto, 1=ForceTop(A), 2=ForceSplit(C1)
+    u16 top_x = 0;
+    u16 top_y = 108;
+    u16 top_w = 1440;
+    u16 top_h = 864;
+    u16 bot_x = 1440;
+    u16 bot_y = 180;
+    u16 bot_w = 960;
+    u16 bot_h = 720;
+    bool dirty = false;
+};
+
 std::atomic<u64> g_pkmn_state{0};
 std::atomic<u64> g_pkmn_moves_packed{0};
 std::mutex g_debug_mutex;
 std::string g_debug_text{"Waiting for Pokemon Y..."};
 
+std::mutex g_cfg_mutex;
+LayoutConfig g_layout_cfg{};
+
 std::chrono::steady_clock::time_point g_last_poll{};
 std::chrono::steady_clock::time_point g_last_debug_fmt{};
+
+struct CroInfo {
+    VAddr base = 0;
+    u32 size = 0;
+    std::string name;
+};
+
+// O(1) cache for backward 4KB CRO0 page scan
+VAddr g_cached_vtable = 0;
+CroInfo g_cached_cro{};
+
+// Hysteresis state
+LayoutMode g_active_layout = LayoutMode::TopOnly;
+LayoutMode g_pending_layout = LayoutMode::TopOnly;
+u32 g_pending_count = 0;
+bool g_layout_initialized = false;
 
 bool SafeRead8(Memory::MemorySystem& mem, const Kernel::Process& proc, VAddr addr, u8& out) {
     if (addr < CODE_BIN_START || !mem.IsValidVirtualAddress(proc, addr)) {
@@ -98,48 +140,49 @@ std::string SafeReadAscii(Memory::MemorySystem& mem, const Kernel::Process& proc
     return s;
 }
 
-struct CroInfo {
-    VAddr base = 0;
-    u32 size = 0;
-    std::string name;
-};
-
-bool ResolveCroForVtable(Memory::MemorySystem& mem, const Kernel::Process& proc, VAddr cro_mgr,
-                         VAddr vtable, CroInfo& out) {
-    u32 count = 0;
-    u32 bases_ptr = 0;
-    if (!SafeRead32(mem, proc, cro_mgr + 0x20, count) ||
-        !SafeRead32(mem, proc, cro_mgr + 0x0C, bases_ptr)) {
+bool ResolveCroForVtable(Memory::MemorySystem& mem, const Kernel::Process& proc, VAddr vtable,
+                         CroInfo& out) {
+    if (vtable >= CODE_BIN_START && vtable < CODE_BIN_END) {
         return false;
     }
-    if (count == 0 || count > 64 || bases_ptr == 0) {
-        return false;
-    }
-    for (u32 i = 0; i < count; ++i) {
-        u32 cro_base = 0;
-        if (!SafeRead32(mem, proc, bases_ptr + i * 4, cro_base) || cro_base == 0) {
-            continue;
-        }
+    if (vtable == g_cached_vtable && g_cached_cro.base != 0) {
         u32 magic = 0;
-        u32 file_size = 0;
-        if (!SafeRead32(mem, proc, cro_base + 0x80, magic) || magic != CRO0_MAGIC) {
-            continue;
-        }
-        if (!SafeRead32(mem, proc, cro_base + 0x90, file_size) || file_size == 0) {
-            continue;
-        }
-        if (vtable >= cro_base && vtable < cro_base + file_size) {
-            out.base = cro_base;
-            out.size = file_size;
-            u32 mod_name_va = 0;
-            if (SafeRead32(mem, proc, cro_base + 0xC0, mod_name_va) && mod_name_va != 0) {
-                if (mod_name_va < cro_base) {
-                    mod_name_va += cro_base; // handle unrelocated offset fallback
-                }
-                out.name = SafeReadAscii(mem, proc, mod_name_va, 32);
-            }
+        if (SafeRead32(mem, proc, g_cached_cro.base + 0x80, magic) && magic == CRO0_MAGIC) {
+            out = g_cached_cro;
             return true;
         }
+        g_cached_vtable = 0;
+        g_cached_cro = {};
+    }
+
+    const VAddr start_page = vtable & ~0xFFFU;
+    for (u32 i = 0; i < 512; ++i) {
+        const VAddr page = start_page - (i * 0x1000U);
+        if (page < CODE_BIN_END) {
+            break;
+        }
+        u32 magic = 0;
+        if (!SafeRead32(mem, proc, page + 0x80, magic) || magic != CRO0_MAGIC) {
+            continue;
+        }
+        u32 file_size = 0;
+        if (!SafeRead32(mem, proc, page + 0x90, file_size) || file_size <= 0x180 ||
+            vtable >= page + file_size) {
+            continue;
+        }
+        out.base = page;
+        out.size = file_size;
+        out.name.clear();
+        u32 mod_name_va = 0;
+        if (SafeRead32(mem, proc, page + 0xC0, mod_name_va) && mod_name_va != 0) {
+            if (mod_name_va < page) {
+                mod_name_va += page;
+            }
+            out.name = SafeReadAscii(mem, proc, mod_name_va, 32);
+        }
+        g_cached_vtable = vtable;
+        g_cached_cro = out;
+        return true;
     }
     return false;
 }
@@ -154,9 +197,48 @@ std::shared_ptr<Kernel::Process> FindPokeYProcess(Core::System& system) {
     return nullptr;
 }
 
+LayoutMode DesiredLayoutForScene(PkmnScene scene, u8 battle_rule) {
+    switch (scene) {
+    case PkmnScene::BattleCommand:
+        return LayoutMode::BattleMain;
+    case PkmnScene::BattleMove:
+        return (battle_rule == 3) ? LayoutMode::SplitBottom : LayoutMode::BattleMove;
+    case PkmnScene::TitleOrIntro:
+    case PkmnScene::OverworldXMenu:
+    case PkmnScene::OverworldSubTouch:
+    case PkmnScene::BattleTarget:
+    case PkmnScene::BattlePartyBagYesNo:
+    case PkmnScene::SubAppTouch:
+        return LayoutMode::SplitBottom;
+    default:
+        return LayoutMode::TopOnly;
+    }
+}
+
+void ApplyLayoutToRenderer(Core::System& system, LayoutMode mode, const LayoutConfig& cfg) {
+    Settings::values.swap_screen = false;
+    Settings::values.upright_screen = false;
+    if (mode == LayoutMode::SplitBottom) {
+        Settings::values.layout_option = Settings::LayoutOption::CustomLayout;
+        Settings::values.custom_top_x = cfg.top_x;
+        Settings::values.custom_top_y = cfg.top_y;
+        Settings::values.custom_top_width = cfg.top_w;
+        Settings::values.custom_top_height = cfg.top_h;
+        Settings::values.custom_bottom_x = cfg.bot_x;
+        Settings::values.custom_bottom_y = cfg.bot_y;
+        Settings::values.custom_bottom_width = cfg.bot_w;
+        Settings::values.custom_bottom_height = cfg.bot_h;
+        Settings::values.custom_second_layer_opacity = 100;
+    } else {
+        Settings::values.layout_option = Settings::LayoutOption::SingleScreen;
+    }
+    system.GPU().Renderer().UpdateCurrentFramebufferLayout(false);
+}
+
 u64 PackState(PkmnScene scene, u8 rule, bool is_wild, bool can_mega, bool mega_toggled,
               bool already_mega, u8 active_pos, u8 move_count, u8 hp_pct,
-              const std::array<u8, 4>& pps, bool is_fading, bool is_pokey) {
+              const std::array<u8, 4>& pps, bool is_fading, bool is_pokey,
+              LayoutMode layout_mode) {
     u64 v = static_cast<u64>(scene) & 0xFULL;
     v |= (static_cast<u64>(rule & 0x7) << 4);
     v |= (static_cast<u64>(is_wild ? 1 : 0) << 7);
@@ -172,6 +254,7 @@ u64 PackState(PkmnScene scene, u8 rule, bool is_wild, bool can_mega, bool mega_t
     v |= (static_cast<u64>(pps[3]) << 48);
     v |= (static_cast<u64>(is_fading ? 1 : 0) << 56);
     v |= (static_cast<u64>(is_pokey ? 1 : 0) << 57);
+    v |= (static_cast<u64>(static_cast<u8>(layout_mode) & 0x3) << 58);
     return v;
 }
 
@@ -182,6 +265,12 @@ namespace PkmnBridge {
 void Reset() {
     g_pkmn_state.store(0, std::memory_order_relaxed);
     g_pkmn_moves_packed.store(0, std::memory_order_relaxed);
+    g_cached_vtable = 0;
+    g_cached_cro = {};
+    g_active_layout = LayoutMode::TopOnly;
+    g_pending_layout = LayoutMode::TopOnly;
+    g_pending_count = 0;
+    g_layout_initialized = false;
     std::scoped_lock lock(g_debug_mutex);
     g_debug_text = "Emulation stopped";
 }
@@ -206,28 +295,20 @@ void Tick(Core::System& system) {
 
     auto& mem = system.Memory();
     VAddr framework = 0;
-    VAddr cro_mgr = 0;
-    if (!SafeRead32(mem, *proc, ADDR_G_FRAMEWORK, framework) || framework == 0 ||
-        !SafeRead32(mem, *proc, ADDR_G_CROMGR, cro_mgr) || cro_mgr == 0) {
+    if (!SafeRead32(mem, *proc, ADDR_G_FRAMEWORK, framework) || framework == 0) {
         g_pkmn_state.store(PackState(PkmnScene::Unknown, 0, false, false, false, false, 0, 0, 0,
-                                     {0, 0, 0, 0}, false, true),
+                                     {0, 0, 0, 0}, false, true, g_active_layout),
                            std::memory_order_relaxed);
         return;
     }
 
     VAddr proc_mgr = 0;
     VAddr top_node = 0;
-    VAddr fade_mgr = 0;
     VAddr applet_stack = 0;
     SafeRead32(mem, *proc, framework + 0x14, proc_mgr);
     SafeRead32(mem, *proc, framework + 0x18, applet_stack);
-    SafeRead32(mem, *proc, framework + 0x30, fade_mgr);
 
-    u8 fade_flag = 0;
-    if (fade_mgr != 0) {
-        SafeRead8(mem, *proc, fade_mgr + 0x4C, fade_flag);
-    }
-    const bool is_fading = (fade_flag != 0);
+    const bool is_fading = false; // Framework+0x30 is audio FadeMgr; hysteresis handles fades.
 
     if (proc_mgr == 0 || !SafeRead32(mem, *proc, proc_mgr + 0x10, top_node) || top_node == 0) {
         return;
@@ -243,7 +324,7 @@ void Tick(Core::System& system) {
     }
 
     CroInfo cro{};
-    const bool in_cro = ResolveCroForVtable(mem, *proc, cro_mgr, proc_vtable, cro);
+    const bool in_cro = ResolveCroForVtable(mem, *proc, proc_vtable, cro);
     const VAddr ghidra_vtable =
         in_cro ? (CRO_GHIDRA_BASE + (proc_vtable - cro.base)) : proc_vtable;
 
@@ -380,8 +461,12 @@ void Tick(Core::System& system) {
                     SafeRead32(mem, *proc, sub_pm + 0x10, sub_top) && sub_top != 0 &&
                     SafeRead32(mem, *proc, sub_top + 0x0C, sub_proc) && sub_proc != 0 &&
                     SafeRead32(mem, *proc, sub_proc + 0x00, sub_vt) && sub_vt != 0) {
-                    sub_vtable_norm =
-                        in_cro ? (CRO_GHIDRA_BASE + (sub_vt - cro.base)) : sub_vt;
+                    CroInfo sub_cro{};
+                    if (ResolveCroForVtable(mem, *proc, sub_vt, sub_cro)) {
+                        sub_vtable_norm = CRO_GHIDRA_BASE + (sub_vt - sub_cro.base);
+                    } else {
+                        sub_vtable_norm = sub_vt;
+                    }
                 }
             }
 
@@ -401,8 +486,7 @@ void Tick(Core::System& system) {
                 if (SafeRead32(mem, *proc, field_sys + 0x158, field_player) && field_player != 0) {
                     SafeRead32(mem, *proc, field_player + 0xC18, player_lock);
                 }
-                if (field_state == 4 && app_evt == 0 && app_active == 0 && !is_fading &&
-                    player_lock != 1) {
+                if (field_state == 4 && app_evt == 0 && app_active == 0 && player_lock != 1) {
                     scene = PkmnScene::OverworldFree;
                 } else {
                     scene = PkmnScene::OverworldBusy;
@@ -420,29 +504,70 @@ void Tick(Core::System& system) {
         scene = PkmnScene::SubAppTouch;
     }
 
+    // Phase 2 Zero-Stutter Emu-Thread Layout Switcher with asymmetric hysteresis
+    LayoutConfig cfg_copy{};
+    {
+        std::scoped_lock lock(g_cfg_mutex);
+        cfg_copy = g_layout_cfg;
+        g_layout_cfg.dirty = false;
+    }
+
+    LayoutMode target_layout = g_active_layout;
+    if (cfg_copy.manual_mode == 1) {
+        target_layout = LayoutMode::TopOnly;
+    } else if (cfg_copy.manual_mode == 2) {
+        target_layout = LayoutMode::SplitBottom;
+    } else if (cfg_copy.auto_enabled) {
+        const LayoutMode desired = DesiredLayoutForScene(scene, battle_rule);
+        if (desired == g_active_layout) {
+            g_pending_layout = desired;
+            g_pending_count = 0;
+            target_layout = g_active_layout;
+        } else {
+            if (desired == g_pending_layout) {
+                g_pending_count++;
+            } else {
+                g_pending_layout = desired;
+                g_pending_count = 1;
+            }
+            const u32 threshold = (desired == LayoutMode::TopOnly) ? 6U : 2U;
+            if (g_pending_count >= threshold) {
+                target_layout = desired;
+                g_pending_count = 0;
+            }
+        }
+    }
+
+    if (!g_layout_initialized || target_layout != g_active_layout || cfg_copy.dirty) {
+        g_active_layout = target_layout;
+        g_layout_initialized = true;
+        ApplyLayoutToRenderer(system, g_active_layout, cfg_copy);
+    }
+
     const u64 packed_moves = static_cast<u64>(move_ids[0]) |
                              (static_cast<u64>(move_ids[1]) << 16) |
                              (static_cast<u64>(move_ids[2]) << 32) |
                              (static_cast<u64>(move_ids[3]) << 48);
     g_pkmn_moves_packed.store(packed_moves, std::memory_order_relaxed);
     g_pkmn_state.store(PackState(scene, battle_rule, is_wild, can_mega, mega_toggled, already_mega,
-                                 active_pos, move_count, hp_pct, pps, is_fading, true),
+                                 active_pos, move_count, hp_pct, pps, is_fading, true,
+                                 g_active_layout),
                        std::memory_order_relaxed);
 
     if (now - g_last_debug_fmt >= std::chrono::milliseconds(180)) {
         g_last_debug_fmt = now;
         std::string msg = fmt::format(
-            "Scene={} CRO={}({:#x}) vt={:#x} st={}\n"
-            "Fade={} Applet={:#x} FldSt={} SubVt={:#x}\n"
+            "Scene={} Lay={} CRO={}({:#x}) vt={:#x} st={}\n"
+            "Applet={:#x} FldSt={} SubVt={:#x}\n"
             "BtlPh={} Rule={} Wild={} Cli={} Pos={} HP={}% Mega={}/{}/{}\n"
             "UI[act={} lst={} ps={} bag={} yn={}]\n"
             "M0={}:{} M1={}:{} M2={}:{} M3={}:{}",
-            static_cast<u32>(scene), cro.name.empty() ? "static" : cro.name, cro.base,
-            ghidra_vtable, node_state, fade_flag, app_evt, field_state, sub_vtable_norm,
-            main_phase, battle_rule, is_wild ? 1 : 0, btl_client_state, active_pos, hp_pct,
-            can_mega ? 1 : 0, mega_toggled ? 1 : 0, already_mega ? 1 : 0, ui_act, ui_list,
-            ui_pokesel, ui_bag, ui_yesno, move_ids[0], pps[0], move_ids[1], pps[1], move_ids[2],
-            pps[2], move_ids[3], pps[3]);
+            static_cast<u32>(scene), static_cast<u32>(g_active_layout),
+            cro.name.empty() ? "static" : cro.name, cro.base, ghidra_vtable, node_state, app_evt,
+            field_state, sub_vtable_norm, main_phase, battle_rule, is_wild ? 1 : 0,
+            btl_client_state, active_pos, hp_pct, can_mega ? 1 : 0, mega_toggled ? 1 : 0,
+            already_mega ? 1 : 0, ui_act, ui_list, ui_pokesel, ui_bag, ui_yesno, move_ids[0],
+            pps[0], move_ids[1], pps[1], move_ids[2], pps[2], move_ids[3], pps[3]);
         std::scoped_lock lock(g_debug_mutex);
         g_debug_text = std::move(msg);
     }
@@ -470,6 +595,24 @@ jstring Java_org_citra_citra_1emu_NativeLibrary_getPkmnDebugText(JNIEnv* env,
         copy = g_debug_text;
     }
     return env->NewStringUTF(copy.c_str());
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setPkmnLayoutConfig(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz, jboolean auto_enabled,
+    jint manual_mode, jint split_top_x, jint split_top_y, jint split_top_w, jint split_top_h,
+    jint split_bot_x, jint split_bot_y, jint split_bot_w, jint split_bot_h) {
+    std::scoped_lock lock(g_cfg_mutex);
+    g_layout_cfg.auto_enabled = (auto_enabled == JNI_TRUE);
+    g_layout_cfg.manual_mode = static_cast<u8>(std::clamp<jint>(manual_mode, 0, 2));
+    g_layout_cfg.top_x = static_cast<u16>(std::max<jint>(0, split_top_x));
+    g_layout_cfg.top_y = static_cast<u16>(std::max<jint>(0, split_top_y));
+    g_layout_cfg.top_w = static_cast<u16>(std::max<jint>(1, split_top_w));
+    g_layout_cfg.top_h = static_cast<u16>(std::max<jint>(1, split_top_h));
+    g_layout_cfg.bot_x = static_cast<u16>(std::max<jint>(0, split_bot_x));
+    g_layout_cfg.bot_y = static_cast<u16>(std::max<jint>(0, split_bot_y));
+    g_layout_cfg.bot_w = static_cast<u16>(std::max<jint>(1, split_bot_w));
+    g_layout_cfg.bot_h = static_cast<u16>(std::max<jint>(1, split_bot_h));
+    g_layout_cfg.dirty = true;
 }
 
 } // extern "C"
