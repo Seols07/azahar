@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include "core/hle/service/service.h"
 
 namespace Core {
@@ -169,6 +172,15 @@ private:
     }
     friend class boost::serialization::access;
 };
+
+struct LoadedCroInfo {
+    std::string name;
+    VAddr base = 0;
+    u32 size = 0;
+};
+
+std::vector<LoadedCroInfo> GetLoadedCrosSnapshot();
+void ClearLoadedCros();
 
 void InstallInterfaces(Core::System& system);
 
